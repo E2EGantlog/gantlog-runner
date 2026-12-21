@@ -53,6 +53,36 @@ docker run -d --name gantlog-runner --restart always \
 `%ProgramData%\gantlog-runner\config.toml`; `GANTLOG_RUNNER_CONFIG` o `--config` lo cambian. Claves: `url`, `tenant`,
 `token`, `name`, `executor`, `tags`, `run_untagged`, `concurrency`, `docker_image`, `work_dir`, `shell`.
 
+## Caché
+
+`cache:` en `.gantlog-ci.yml` (clave, rutas y `policy`: `pull-push`, `pull` o `push`). Gantlog manda la clave ya
+expandida y las rutas revisadas (relativas, sin `..`).
+
+- **docker**: cada ruta es un volumen con nombre (`gantlog-cache-<hash del repo, la clave y la ruta>`) montado sobre la
+  carpeta del trabajo; persiste entre trabajos del mismo repo y clave en esa máquina. Bórralos con
+  `docker volume prune` o `docker volume rm`.
+- **shell**: la caché es una carpeta en `<work_dir>/cache/<hash del repo y la clave>`. Con `pull`/`pull-push` se copia
+  al clon antes del script; con `push`/`pull-push` se guarda al terminar **bien** el script, en una carpeta nueva que
+  reemplaza a la anterior de una vez. Un fallo al guardar solo deja un aviso en el log.
+- Los enlaces simbólicos no se copian.
+
+## Artefactos
+
+`artifacts:` (rutas con comodines como `dist/*.jar`, carpetas o archivos, y `when`: `on_success`, `on_failure` o
+`always`). Al terminar, el runner junta los archivos (sin enlaces simbólicos ni nada fuera del clon), los comprime en un
+zip, lo anuncia a Gantlog con su tamaño y sha256, lo sube a la URL prefirmada que Gantlog le da (sin el token del
+runner) y avisa que terminó. Si no hay archivos, no sube nada. Si la subida falla con el script bien, el trabajo falla
+como error del runner. Los artefactos cuentan contra el almacenamiento del plan y se guardan 30 días (máximo 90).
+
+## needs / dependencias
+
+Los trabajos con `needs:` (o `dependencies:`) reciben los artefactos de los trabajos anteriores: el runner baja cada zip
+de su URL prefirmada, revisa tamaño y sha256 y lo abre en el clon antes del script. Rechaza entradas con rutas absolutas
+o que salgan de la carpeta, no crea enlaces simbólicos y limita lo descomprimido (10 veces el zip, mínimo 1 GB, máximo
+20 GB). Cualquier fallo es un error del runner.
+
+Requiere el runner **0.2.0** o más nuevo.
+
 ## Desarrollo
 
 ```bash
@@ -68,6 +98,11 @@ go build ./cmd/gantlog-runner
 makes outbound HTTPS calls, runs each job in a Docker container (`docker` executor) or directly on the machine
 (`shell`), clones with a short-lived read-only job token sent in a header (never in the URL), masks secrets in the log
 before they leave the machine and keeps its own token in a `0600` config file. No third-party dependencies.
+
+Since 0.2.0 it supports `cache:` (named Docker volumes per path with the `docker` executor; a local folder replaced
+atomically after a successful script with `shell`), `artifacts:` (zipped, checked with sha256 and uploaded to a
+presigned storage URL, never with the runner token) and `needs:`/`dependencies:` (artifacts of earlier jobs are
+downloaded, verified and extracted into the build folder, with zip-slip and size guards).
 
 Install: download the binary for your OS from *Releases*, create a registration token in Gantlog › Repositories ›
 Runners, then `gantlog-runner register --url https://app.gantlog.com --tenant <company> --name build-01` and

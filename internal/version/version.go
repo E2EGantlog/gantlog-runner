@@ -2,7 +2,7 @@
 package version
 
 // Version del runner (SemVer). Gantlog rechaza con 426 las anteriores a la mínima.
-var Version = "0.1.0"
+var Version = "0.2.0"
 
 // Commit del build.
 var Commit = "dev"
