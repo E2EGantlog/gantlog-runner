@@ -23,11 +23,30 @@ type fakeAPI struct {
 	results  map[string]client.Result
 	cancel   map[string]bool
 	finished chan string
+	// Artefactos (HU-266): uploadURL es adonde se sube; created guarda el sha256 anunciado y done los terminados.
+	uploadURL string
+	created   map[string]string
+	done      map[string]string
 }
 
 func newFake(jobs ...*client.Job) *fakeAPI {
 	return &fakeAPI{jobs: jobs, logs: map[string]map[int]string{}, results: map[string]client.Result{},
-		cancel: map[string]bool{}, finished: make(chan string, 10)}
+		cancel: map[string]bool{}, finished: make(chan string, 10), created: map[string]string{}, done: map[string]string{}}
+}
+
+func (f *fakeAPI) CreateArtifact(ctx context.Context, id string, size int64, sha string) (*client.ArtifactUpload, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.created[id] = sha
+	return &client.ArtifactUpload{ArtifactID: "art-" + id, URL: f.uploadURL + "/" + id, Method: "PUT",
+		Headers: map[string]string{"Content-Type": "application/zip"}}, nil
+}
+
+func (f *fakeAPI) ArtifactDone(ctx context.Context, id, artifactID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.done[id] = artifactID
+	return nil
 }
 
 func (f *fakeAPI) Request(ctx context.Context) (*client.Job, error) {
@@ -110,11 +129,16 @@ func job(id, url, sha string, script ...string) *client.Job {
 
 func start(t *testing.T, api *fakeAPI) context.CancelFunc {
 	t.Helper()
+	return startIn(t, api, t.TempDir(), 2)
+}
+
+func startIn(t *testing.T, api *fakeAPI, workDir string, concurrency int) context.CancelFunc {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("shell scripts")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	r := &Runner{Config: &config.Config{Name: "prueba", Executor: "shell", Concurrency: 2, WorkDir: t.TempDir(), Shell: "sh"},
+	r := &Runner{Config: &config.Config{Name: "prueba", Executor: "shell", Concurrency: concurrency, WorkDir: workDir, Shell: "sh"},
 		API: api, Logger: Discard, Beat: 100 * time.Millisecond}
 	go r.Run(ctx)
 	return cancel

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -100,6 +101,42 @@ type Job struct {
 	TimeoutMinutes int        `json:"timeoutMinutes"`
 	Git            Git        `json:"git"`
 	RepoPath       string     `json:"repoPath"`
+	RepoID         string     `json:"repoId"`
+	// Cache, Artifacts y Dependencies llegan desde la 0.2.0 (HU-266); pueden faltar.
+	Cache        *Cache       `json:"cache"`
+	Artifacts    *Artifacts   `json:"artifacts"`
+	Dependencies []Dependency `json:"dependencies"`
+}
+
+// Cache de un trabajo: la clave ya viene expandida por Gantlog y las rutas son relativas y revisadas.
+type Cache struct {
+	Key    string   `json:"key"`
+	Paths  []string `json:"paths"`
+	Policy string   `json:"policy"` // pull-push, pull o push
+}
+
+// Artifacts: rutas relativas (con comodines de filepath.Match) que se suben al terminar según When.
+type Artifacts struct {
+	Paths []string `json:"paths"`
+	When  string   `json:"when"` // on_success, on_failure o always
+}
+
+// Dependency es un artefacto de un trabajo anterior (needs/dependencies) que se baja antes de correr el script.
+type Dependency struct {
+	Job        string `json:"job"`
+	ArtifactID string `json:"artifactId"`
+	URL        string `json:"url"` // GET prefirmado
+	SizeBytes  int64  `json:"sizeBytes"`
+	SHA256     string `json:"sha256"`
+}
+
+// ArtifactUpload dice dónde subir el zip de artefactos (URL prefirmada del almacenamiento).
+type ArtifactUpload struct {
+	ArtifactID string            `json:"artifactId"`
+	URL        string            `json:"url"`
+	Method     string            `json:"method"`
+	Headers    map[string]string `json:"headers"`
+	ExpiresAt  string            `json:"expiresAt"`
 }
 
 // Result es cómo terminó un trabajo.
@@ -185,6 +222,104 @@ func (c *Client) Log(ctx context.Context, jobID string, seq int, text string) (b
 func (c *Client) Finish(ctx context.Context, jobID string, result Result) error {
 	return c.do(ctx, c.http, http.MethodPut, "/runner/jobs/"+url.PathEscape(jobID), c.token, result,
 		http.StatusNoContent, nil)
+}
+
+// CreateArtifact anuncia el zip de artefactos del trabajo y recibe la URL prefirmada para subirlo.
+func (c *Client) CreateArtifact(ctx context.Context, jobID string, sizeBytes int64, sha256 string) (*ArtifactUpload, error) {
+	var out ArtifactUpload
+	body := map[string]any{"sizeBytes": sizeBytes, "sha256": sha256}
+	if err := c.do(ctx, c.http, http.MethodPost, "/runner/jobs/"+url.PathEscape(jobID)+"/artifact", c.token, body,
+		http.StatusOK, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ArtifactDone avisa que el zip ya está subido.
+func (c *Client) ArtifactDone(ctx context.Context, jobID, artifactID string) error {
+	return c.do(ctx, c.http, http.MethodPost,
+		"/runner/jobs/"+url.PathEscape(jobID)+"/artifact/"+url.PathEscape(artifactID)+"/done", c.token, nil,
+		http.StatusNoContent, nil)
+}
+
+// storage habla con el almacenamiento (URLs prefirmadas): sin tope de tiempo propio, lo pone el contexto.
+var storage = &http.Client{}
+
+func storageURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return errors.New("gantlog sent an invalid storage URL")
+	}
+	return nil
+}
+
+// Upload sube el archivo a la URL prefirmada con el método y las cabeceras que dio Gantlog; nunca manda el token del
+// runner (la URL ya lleva su firma).
+func Upload(ctx context.Context, up *ArtifactUpload, path string) error {
+	if err := storageURL(up.URL); err != nil {
+		return err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	method := up.Method
+	if method == "" {
+		method = http.MethodPut
+	}
+	req, err := http.NewRequestWithContext(ctx, method, up.URL, f)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = info.Size()
+	for k, v := range up.Headers {
+		req.Header.Set(k, v)
+	}
+	req.Header.Set("User-Agent", "gantlog-runner/"+version.Version)
+	resp, err := storage.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("storage: upload failed with status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// Download baja una URL prefirmada a w, como mucho limit bytes (sin el token del runner). Devuelve cuántos bajó; si
+// el archivo pasa de limit, error.
+func Download(ctx context.Context, rawURL string, w io.Writer, limit int64) (int64, error) {
+	if err := storageURL(rawURL); err != nil {
+		return 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("User-Agent", "gantlog-runner/"+version.Version)
+	resp, err := storage.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("storage: download failed with status %d", resp.StatusCode)
+	}
+	n, err := io.Copy(w, io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return n, err
+	}
+	if n > limit {
+		return n, fmt.Errorf("storage: download is larger than %d bytes", limit)
+	}
+	return n, nil
 }
 
 func (c *Client) do(ctx context.Context, hc *http.Client, method, path, token string, body any, want int, out any) error {

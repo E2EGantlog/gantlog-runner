@@ -157,26 +157,8 @@ func runDocker(ctx context.Context, job *client.Job, image, dir string, lines []
 	if image == "" {
 		image = "alpine:3"
 	}
-	work := "/builds/" + strings.Trim(job.RepoPath, "/")
-	if job.RepoPath == "" {
-		work = "/builds/repo"
-	}
 	name := "gantlog-job-" + job.ID + "-" + strconv.FormatInt(time.Now().UnixNano()%1e6, 10)
-	args := []string{"run", "--rm", "--name", name, "--pull", "missing", "-i",
-		"--label", "com.gantlog.job=" + job.ID,
-		"-v", dir + ":" + work, "-w", work, "--entrypoint", "sh"}
-	extra := map[string]string{"GANTLOG_BUILDS_DIR": work}
-	keys := []string{}
-	for _, v := range job.Variables {
-		keys = append(keys, v.Key)
-	}
-	for k := range extra {
-		keys = append(keys, k)
-	}
-	for _, k := range keys {
-		args = append(args, "-e", k)
-	}
-	args = append(args, image, "-s")
+	args, extra := dockerArgs(job, image, dir, name)
 	cmd := exec.CommandContext(ctx, "docker", args...)
 	cmd.Env = jobEnv(job, extra)
 	cmd.Stdin = strings.NewReader(shellScript(lines))
@@ -192,4 +174,32 @@ func runDocker(ctx context.Context, job *client.Job, image, dir string, lines []
 		return nil
 	}
 	return cmd.Run()
+}
+
+// dockerArgs arma los argumentos de «docker run»: la carpeta clonada en /builds/<repo> y un volumen con nombre por
+// cada ruta de la caché (HU-266) encima de ella.
+func dockerArgs(job *client.Job, image, dir, name string) ([]string, map[string]string) {
+	work := "/builds/" + strings.Trim(job.RepoPath, "/")
+	if job.RepoPath == "" {
+		work = "/builds/repo"
+	}
+	args := []string{"run", "--rm", "--name", name, "--pull", "missing", "-i",
+		"--label", "com.gantlog.job=" + job.ID,
+		"-v", dir + ":" + work}
+	for _, p := range cachePaths(job) {
+		args = append(args, "-v", cacheVolume(job, p)+":"+work+"/"+p)
+	}
+	args = append(args, "-w", work, "--entrypoint", "sh")
+	extra := map[string]string{"GANTLOG_BUILDS_DIR": work}
+	keys := []string{}
+	for _, v := range job.Variables {
+		keys = append(keys, v.Key)
+	}
+	for k := range extra {
+		keys = append(keys, k)
+	}
+	for _, k := range keys {
+		args = append(args, "-e", k)
+	}
+	return append(args, image, "-s"), extra
 }

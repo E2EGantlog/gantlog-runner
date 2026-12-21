@@ -27,6 +27,8 @@ type API interface {
 	Beat(ctx context.Context, jobID string) (bool, error)
 	Log(ctx context.Context, jobID string, seq int, text string) (bool, error)
 	Finish(ctx context.Context, jobID string, result client.Result) error
+	CreateArtifact(ctx context.Context, jobID string, sizeBytes int64, sha256 string) (*client.ArtifactUpload, error)
+	ArtifactDone(ctx context.Context, jobID, artifactID string) error
 }
 
 // Runner corre hasta que se cancela el contexto.
@@ -187,7 +189,8 @@ func (r *Runner) execute(parent context.Context, job *client.Job) client.Result 
 
 var errTimeout = errors.New("job timeout")
 
-// steps: carpeta propia, clonar, before_script + script y siempre after_script (con su propio tope de 5 min).
+// steps: carpeta propia, clonar, bajar los artefactos de los trabajos anteriores, restaurar la caché, before_script +
+// script, siempre after_script (con su propio tope de 5 min), guardar la caché y subir los artefactos.
 func (r *Runner) steps(ctx context.Context, job *client.Job, out *logSink) error {
 	base := r.Config.WorkDir
 	if base == "" {
@@ -195,13 +198,24 @@ func (r *Runner) steps(ctx context.Context, job *client.Job, out *logSink) error
 	}
 	dir := filepath.Join(base, job.ID)
 	defer os.RemoveAll(dir)
+	docker := r.Config.Executor == "docker"
 	out.Line(fmt.Sprintf("Running on %s (%s executor)", r.Config.Name, r.Config.Executor))
 	out.Line(fmt.Sprintf("Fetching %s at %.12s", job.Git.Ref, job.Git.SHA))
 	if err := clone(ctx, job, dir, out); err != nil {
 		return err
 	}
+	if err := fetchDependencies(ctx, base, dir, job, out); err != nil {
+		return err
+	}
+	if docker {
+		for _, p := range cachePaths(job) {
+			out.Line("Using cache volume for " + p)
+		}
+	} else {
+		restoreCache(base, dir, job, out)
+	}
 	run := func(c context.Context, lines []string) error {
-		if r.Config.Executor == "docker" {
+		if docker {
 			image := job.Image
 			if image == "" {
 				image = r.Config.DockerImage
@@ -219,6 +233,24 @@ func (r *Runner) steps(ctx context.Context, job *client.Job, out *logSink) error
 			out.Line("after_script failed (ignored): " + aerr.Error())
 		}
 		acancel()
+	}
+	// Cancelado: ni caché ni artefactos.
+	if errors.Is(context.Cause(ctx), context.Canceled) {
+		return err
+	}
+	if err == nil && !docker {
+		saveCache(base, dir, job, out)
+	}
+	if wantsArtifacts(job.Artifacts, err == nil) {
+		uctx, ucancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Minute)
+		uerr := uploadArtifacts(uctx, r.API, base, dir, job, out)
+		ucancel()
+		if uerr != nil {
+			if err == nil {
+				return errSetup{fmt.Errorf("could not upload artifacts: %w", uerr)}
+			}
+			out.Line("Warning: could not upload artifacts: " + uerr.Error())
+		}
 	}
 	return err
 }
