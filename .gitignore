@@ -1,0 +1,4 @@
+/dist/
+/gantlog-runner
+*.exe
+config.toml
